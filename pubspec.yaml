@@ -1,6 +1,7 @@
 name: asd
-description: Android SDK Downloader
-version: 1.0.0
+description: Android SDK Downloader - pure Dart, dependency-free rewrite.
+version: 2.0.0
+publish_to: none
 
 environment:
   sdk: '>=3.0.0 <4.0.0'

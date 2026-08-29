@@ -16,12 +16,10 @@ jobs:
             target: linux
             asd_output: asd
             installer_output: installer
-            bundle_output: asd-linux.tar.gz
           - os: windows-latest
             target: windows
             asd_output: asd.exe
             installer_output: installer.exe
-            bundle_output: asd-windows.zip
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -32,25 +30,10 @@ jobs:
 
       - run: dart compile exe bin/asd.dart -o ${{ matrix.asd_output }}
 
-      - run: dart compile exe bin/installer.dart -o ${{ matrix.installer_output }}
+      - name: Fuse asd binary into installer source
+        run: dart run tool/embed_installer.dart ${{ matrix.asd_output }} bin/installer.dart installer_embedded.dart
 
-      - name: Bundle archive (Linux)
-        if: matrix.target == 'linux'
-        run: |
-          mkdir -p bundle
-          cp ${{ matrix.asd_output }} bundle/asd
-          cp ${{ matrix.installer_output }} bundle/installer
-          chmod +x bundle/asd bundle/installer
-          tar -C bundle -czf asd-linux.tar.gz asd installer
-
-      - name: Bundle archive (Windows)
-        if: matrix.target == 'windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path bundle
-          Copy-Item ${{ matrix.asd_output }} bundle/asd.exe
-          Copy-Item ${{ matrix.installer_output }} bundle/installer.exe
-          Compress-Archive -Path bundle/asd.exe, bundle/installer.exe -DestinationPath asd-windows.zip
+      - run: dart compile exe installer_embedded.dart -o ${{ matrix.installer_output }}
 
       - uses: actions/upload-artifact@v4
         with:
@@ -61,11 +44,6 @@ jobs:
         with:
           name: installer-${{ matrix.target }}
           path: ${{ matrix.installer_output }}
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: bundle-${{ matrix.target }}
-          path: ${{ matrix.bundle_output }}
 
   release:
     needs: build
@@ -89,8 +67,6 @@ jobs:
           cp artifacts/asd-windows/asd.exe release/asd-windows.exe
           cp artifacts/installer-linux/installer release/installer-linux
           cp artifacts/installer-windows/installer.exe release/installer-windows.exe
-          cp artifacts/bundle-linux/asd-linux.tar.gz release/asd-linux.tar.gz
-          cp artifacts/bundle-windows/asd-windows.zip release/asd-windows.zip
           chmod +x release/asd-linux release/installer-linux
 
       - env:
@@ -102,8 +78,6 @@ jobs:
             release/asd-windows.exe \
             release/installer-linux \
             release/installer-windows.exe \
-            release/asd-linux.tar.gz \
-            release/asd-windows.zip \
             --title "$TAG" \
             --notes "Automated build from commit ${{ github.sha }}" \
             --repo "${{ github.repository }}"

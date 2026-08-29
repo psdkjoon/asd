@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 // ===================== Entry Point =====================
@@ -59,6 +60,13 @@ Future<bool> maybeRetrySudo(FileSystemException e, List<String> args) async {
   }
 }
 
+// ===================== Embedded Payload =====================
+
+// Replaced with the base64-encoded asd binary by tool/embed_installer.dart
+// as part of the build. Compiling this file directly leaves the payload
+// unset and the installer will refuse to run.
+const String _embeddedAsdBase64 = '__ASD_BASE64_PLACEHOLDER__';
+
 // ===================== Installer =====================
 
 Future<void> runInstaller(List<String> args) async {
@@ -67,27 +75,32 @@ Future<void> runInstaller(List<String> args) async {
     return;
   }
 
+  if (_embeddedAsdBase64.startsWith('__ASD_BASE64_PLACEHOLDER')) {
+    throw AsdInstallException(
+      'This installer was compiled without an embedded asd binary. '
+      'Build it via tool/embed_installer.dart (see README) instead of compiling bin/installer.dart directly.',
+    );
+  }
+
   final home = Platform.environment['HOME'] ?? Platform.environment['USERPROFILE'] ?? '.';
   final defaultInstallDir = Platform.isWindows
       ? joinPath([Platform.environment['LOCALAPPDATA'] ?? home, 'asd', 'bin'])
       : '/usr/local/bin';
   final installDir = args.isNotEmpty ? args[0] : defaultInstallDir;
 
-  final selfDir = pathDirname(Platform.resolvedExecutable);
   final binaryName = Platform.isWindows ? 'asd.exe' : 'asd';
-  final sourceBinary = File(joinPath([selfDir, binaryName]));
-
-  if (!await sourceBinary.exists()) {
-    throw AsdInstallException(
-      "Could not find '$binaryName' next to this installer at ${sourceBinary.path}. "
-      "Make sure the installer and the asd binary were extracted from the same release archive.",
-    );
-  }
+  final destPath = joinPath([installDir, binaryName]);
 
   print('Installing asd to $installDir ...');
   await Directory(installDir).create(recursive: true);
-  final destPath = joinPath([installDir, binaryName]);
-  await sourceBinary.copy(destPath);
+
+  List<int> asdBytes;
+  try {
+    asdBytes = base64.decode(_embeddedAsdBase64);
+  } catch (e) {
+    throw AsdInstallException('Embedded asd payload is corrupt: $e');
+  }
+  await File(destPath).writeAsBytes(asdBytes);
 
   if (!Platform.isWindows) {
     try {
@@ -123,14 +136,12 @@ void printUsage() {
   final defaultDir = Platform.isWindows ? '%LOCALAPPDATA%\\asd\\bin' : '/usr/local/bin';
   print('''
 Offline installer for asd (Android SDK Downloader).
+The asd binary is embedded inside this executable - nothing is downloaded.
 
 Usage: installer [install_dir]
 
 Arguments:
   install_dir   Directory to install the asd binary into (default: $defaultDir)
-
-This installer does not download anything: it expects the asd binary to
-already sit next to it, exactly as shipped together in the release archive.
 
 Examples:
   ./installer
@@ -142,10 +153,3 @@ Examples:
 // ===================== Path Utilities =====================
 
 String joinPath(List<String> parts) => parts.where((p) => p.isNotEmpty).join(Platform.pathSeparator);
-
-String pathDirname(String path) {
-  final normalized = path.replaceAll('\\', '/');
-  final idx = normalized.lastIndexOf('/');
-  if (idx <= 0) return normalized.startsWith('/') ? '/' : '.';
-  return normalized.substring(0, idx);
-}
