@@ -634,7 +634,7 @@ Future<void> _extractEntry(RandomAccessFile file, _ZipEntry entry, String destDi
   if (entry.compressionMethod == 0) {
     outBytes = compressedBytes;
   } else if (entry.compressionMethod == 8) {
-    outBytes = const ZLibDecoder(raw: true).convert(compressedBytes);
+    outBytes = ZLibDecoder(raw: true).convert(compressedBytes);
   } else {
     throw AsdException('Unsupported compression method ${entry.compressionMethod} for $normalizedName');
   }
