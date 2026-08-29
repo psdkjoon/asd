@@ -1,0 +1,151 @@
+import 'dart:io';
+
+// ===================== Entry Point =====================
+
+Future<void> main(List<String> arguments) async {
+  try {
+    await runInstaller(arguments);
+  } on FileSystemException catch (e) {
+    final handled = await maybeRetrySudo(e, arguments);
+    if (handled) return;
+    if (Platform.isWindows && isPermissionError(e)) {
+      stderr.writeln('Error: Permission denied: ${e.path ?? ''}');
+      stderr.writeln('Try running this from an Administrator (elevated) terminal.');
+    } else {
+      stderr.writeln('Error: ${e.message}${e.path != null ? ': ${e.path}' : ''}');
+    }
+    exitCode = 1;
+  } on AsdInstallException catch (e) {
+    stderr.writeln('Error: ${e.message}');
+    exitCode = 1;
+  } catch (e) {
+    stderr.writeln('Error: $e');
+    exitCode = 1;
+  }
+}
+
+class AsdInstallException implements Exception {
+  final String message;
+  AsdInstallException(this.message);
+  @override
+  String toString() => message;
+}
+
+bool isPermissionError(FileSystemException e) {
+  final code = e.osError?.errorCode;
+  return code == 13 || code == 1 || code == 5;
+}
+
+Future<bool> maybeRetrySudo(FileSystemException e, List<String> args) async {
+  if (!isPermissionError(e)) return false;
+  if (!(Platform.isLinux || Platform.isMacOS)) return false;
+  if (Platform.environment['ASD_SUDO_REEXEC'] == '1') return false;
+  stderr.writeln('Permission denied, retrying with sudo ...');
+  final env = Map<String, String>.from(Platform.environment);
+  env['ASD_SUDO_REEXEC'] = '1';
+  try {
+    final process = await Process.start(
+      'sudo',
+      [Platform.resolvedExecutable, ...args],
+      environment: env,
+      mode: ProcessStartMode.inheritStdio,
+    );
+    exitCode = await process.exitCode;
+    return true;
+  } on ProcessException {
+    stderr.writeln('Error: sudo is not available or was denied.');
+    exitCode = 1;
+    return true;
+  }
+}
+
+// ===================== Installer =====================
+
+Future<void> runInstaller(List<String> args) async {
+  if (args.isNotEmpty && (args[0] == '--help' || args[0] == '-h')) {
+    printUsage();
+    return;
+  }
+
+  final home = Platform.environment['HOME'] ?? Platform.environment['USERPROFILE'] ?? '.';
+  final defaultInstallDir = Platform.isWindows
+      ? joinPath([Platform.environment['LOCALAPPDATA'] ?? home, 'asd', 'bin'])
+      : '/usr/local/bin';
+  final installDir = args.isNotEmpty ? args[0] : defaultInstallDir;
+
+  final selfDir = pathDirname(Platform.resolvedExecutable);
+  final binaryName = Platform.isWindows ? 'asd.exe' : 'asd';
+  final sourceBinary = File(joinPath([selfDir, binaryName]));
+
+  if (!await sourceBinary.exists()) {
+    throw AsdInstallException(
+      "Could not find '$binaryName' next to this installer at ${sourceBinary.path}. "
+      "Make sure the installer and the asd binary were extracted from the same release archive.",
+    );
+  }
+
+  print('Installing asd to $installDir ...');
+  await Directory(installDir).create(recursive: true);
+  final destPath = joinPath([installDir, binaryName]);
+  await sourceBinary.copy(destPath);
+
+  if (!Platform.isWindows) {
+    try {
+      await Process.run('chmod', ['755', destPath]);
+    } catch (_) {}
+  }
+
+  print('Installed: $destPath');
+  printHint(installDir);
+}
+
+void printHint(String installDir) {
+  print('');
+  print('Done!');
+  final pathEntries = (Platform.environment['PATH'] ?? '').split(Platform.isWindows ? ';' : ':');
+  final onPath = pathEntries.contains(installDir);
+  if (!onPath) {
+    print('Add $installDir to your PATH:');
+    if (Platform.isWindows) {
+      print('  setx PATH "%PATH%;$installDir"');
+      print('  (open a new terminal for this to take effect)');
+    } else {
+      print('  export PATH="$installDir:\$PATH"');
+      print('  Add that line to your ~/.bashrc or ~/.zshrc to make it permanent.');
+    }
+  }
+  print('');
+  print('To fetch the package registry (required before first use):');
+  print('  asd --update');
+}
+
+void printUsage() {
+  final defaultDir = Platform.isWindows ? '%LOCALAPPDATA%\\asd\\bin' : '/usr/local/bin';
+  print('''
+Offline installer for asd (Android SDK Downloader).
+
+Usage: installer [install_dir]
+
+Arguments:
+  install_dir   Directory to install the asd binary into (default: $defaultDir)
+
+This installer does not download anything: it expects the asd binary to
+already sit next to it, exactly as shipped together in the release archive.
+
+Examples:
+  ./installer
+  sudo ./installer /usr/local/bin
+  ./installer ~/.local/bin
+''');
+}
+
+// ===================== Path Utilities =====================
+
+String joinPath(List<String> parts) => parts.where((p) => p.isNotEmpty).join(Platform.pathSeparator);
+
+String pathDirname(String path) {
+  final normalized = path.replaceAll('\\', '/');
+  final idx = normalized.lastIndexOf('/');
+  if (idx <= 0) return normalized.startsWith('/') ? '/' : '.';
+  return normalized.substring(0, idx);
+}
