@@ -1,6 +1,6 @@
 name: asd
 description: Android SDK Downloader - pure Dart, dependency-free rewrite.
-version: 2.0.0
+version: 3.0.0
 publish_to: none
 
 environment:

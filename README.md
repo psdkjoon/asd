@@ -49,7 +49,7 @@ asd <command> [args]
 | `asd --list, -l [name]` | List available packages |
 | `asd --installed, -i [name]` | List installed SDK components |
 | `asd --remove, -rm <name>` | Remove an installed SDK component |
-| `asd --fix, -f [name]` | Repair broken or missing packages |
+| `asd --fix, -f [name]` | Check and repair broken, corrupted, or orphaned packages |
 | `asd --update, -up` | Update the package registry from remote |
 | `asd --verify, -v <name>` | Verify checksum of an installed component (skipped automatically if the registry has no checksum for it) |
 | `asd --help, -h` | Show help |
@@ -60,8 +60,32 @@ asd <command> [args]
 |----------|---------|--------------|
 | `ANDROID_HOME` | `~/dev/Android/Sdk` | Android SDK root directory |
 | `ASD_CSV` | `~/.cache/asd/myket.csv` | Path to the CSV package registry |
-| `ASD_CONNECTIONS` | `8` | Parallel HTTP connections used for downloads |
+| `ASD_CONNECTIONS` | `16` | Max parallel HTTP connections used for downloads (auto-scaled down for small files) |
 | `ASD_SKIP_CHECKSUM` | unset | Set to `1` to always skip checksum verification, even if the registry has one |
+
+## Downloads: caching, resume, and speed
+
+Archives are downloaded into a `downloads/` folder next to the CSV registry (e.g. `~/.cache/asd/downloads/`) instead of a throwaway temp directory. This means:
+
+- **Resume after failure.** If a download is interrupted (network error, Ctrl-C, power loss), the next attempt at the same package picks up from where it left off instead of restarting from zero — both for single-connection and multi-connection (ranged) downloads.
+- **Multi-connection downloads** split the file into chunks (up to `ASD_CONNECTIONS` in parallel, auto-scaled to file size) for faster throughput, and each chunk retries and resumes independently on error, with exponential backoff, instead of failing the whole download.
+- **Live progress** shows percentage, bytes downloaded/total, current speed, and an ETA, refreshed several times a second.
+- Successfully downloaded archives stay cached, so `--fix` and `--verify` can reuse them without re-downloading.
+
+## Package integrity: `--fix`
+
+`asd --fix` no longer just checks for empty install directories. For every installed package it checks:
+
+- The `package.xml` is present and parseable.
+- The package still exists in the registry (packages removed upstream are reported and skipped, not blindly reinstalled).
+- The install directory actually contains files.
+- If a cached archive exists, its SHA-1 checksum still matches the registry.
+
+Anything broken is reinstalled automatically; anything merely orphaned (no longer in the registry) is reported without being touched.
+
+## Executable permissions
+
+SDK archives (NDK toolchains, `emulator`, `platform-tools`, etc.) ship files that must stay executable and, in some cases, symlinks. Extraction now reads the Unix permission bits and symlink targets stored in the ZIP's central directory and re-applies them on disk, so `asd`-installed tools work immediately without a manual `chmod +x`.
 
 ## Sudo handling
 

@@ -142,8 +142,11 @@ Commands:
 Environment:
   ANDROID_HOME       Android SDK root directory (default: ~/dev/Android/Sdk)
   ASD_CSV            Path to the CSV package registry (default: ~/.cache/asd/myket.csv)
-  ASD_CONNECTIONS    Parallel download connections (default: 8)
+  ASD_CONNECTIONS    Max parallel download connections (default: 16)
   ASD_SKIP_CHECKSUM  Set to 1 to always skip checksum verification
+
+Downloads are cached next to the CSV registry (in a "downloads" subfolder) and
+resumed automatically after an interrupted or failed download.
 
 Bypassing sudo:
   Set ASD_CSV and ANDROID_HOME to writable paths to avoid sudo entirely:
@@ -255,10 +258,85 @@ Future<String> httpGetString(String url) async {
   }
 }
 
+const int _maxChunkRetries = 5;
+const int _minChunkSize = 4 * 1024 * 1024;
+
+class _Progress {
+  final int? total;
+  int received;
+  final DateTime start = DateTime.now();
+  DateTime lastSample = DateTime.now();
+  int lastSampleReceived = 0;
+  double speedBps = 0;
+  DateTime lastPrint = DateTime.fromMillisecondsSinceEpoch(0);
+
+  _Progress(this.total, this.received);
+
+  void add(int n) {
+    received += n;
+    _maybePrint();
+  }
+
+  void _maybePrint() {
+    final now = DateTime.now();
+    if (now.difference(lastPrint).inMilliseconds < 150) return;
+    final elapsed = now.difference(lastSample).inMilliseconds;
+    if (elapsed >= 400) {
+      final delta = received - lastSampleReceived;
+      speedBps = delta / (elapsed / 1000);
+      lastSample = now;
+      lastSampleReceived = received;
+    }
+    lastPrint = now;
+    _render();
+  }
+
+  void _render() {
+    final speed = '${_humanSize(speedBps.round())}/s';
+    if (total != null && total! > 0) {
+      final pct = (received / total! * 100).clamp(0, 100).toStringAsFixed(1);
+      final remaining = total! - received;
+      final eta = speedBps > 1 ? _humanDuration(remaining / speedBps) : '--:--';
+      stdout.write(
+          '\r\x1b[KDownloading... $pct% (${_humanSize(received)} / ${_humanSize(total!)}) $speed ETA $eta');
+    } else {
+      stdout.write('\r\x1b[KDownloading... ${_humanSize(received)} $speed');
+    }
+  }
+
+  void finish() {
+    _render();
+    stdout.writeln();
+  }
+}
+
+String _humanSize(int bytes) {
+  const units = ['B', 'KB', 'MB', 'GB'];
+  double size = bytes.toDouble();
+  var unit = 0;
+  while (size >= 1024 && unit < units.length - 1) {
+    size /= 1024;
+    unit++;
+  }
+  return '${size.toStringAsFixed(1)}${units[unit]}';
+}
+
+String _humanDuration(double seconds) {
+  if (!seconds.isFinite || seconds < 0) return '--:--';
+  final total = seconds.round();
+  final h = total ~/ 3600;
+  final m = (total % 3600) ~/ 60;
+  final s = total % 60;
+  if (h > 0) return '${h}h${m.toString().padLeft(2, '0')}m';
+  return '${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
+}
+
 Future<void> downloadFile(String url, String destPath) async {
-  final connections = int.tryParse(Platform.environment['ASD_CONNECTIONS'] ?? '') ?? 8;
+  final connections = int.tryParse(Platform.environment['ASD_CONNECTIONS'] ?? '') ?? 16;
   final uri = Uri.parse(url);
   final client = HttpClient();
+  client.connectionTimeout = const Duration(seconds: 20);
+  client.idleTimeout = const Duration(seconds: 30);
   try {
     int? totalSize;
     var acceptsRanges = false;
@@ -273,11 +351,15 @@ Future<void> downloadFile(String url, String destPath) async {
       acceptsRanges = false;
     }
 
-    if (totalSize != null && acceptsRanges && totalSize > 1024 * 1024 && connections > 1) {
-      await _downloadRanged(client, uri, destPath, totalSize, connections);
+    final effectiveConnections = totalSize != null ? (totalSize / _minChunkSize).ceil().clamp(1, connections) : 1;
+
+    if (totalSize != null && acceptsRanges && totalSize > _minChunkSize && effectiveConnections > 1) {
+      await _downloadRanged(client, uri, destPath, totalSize, effectiveConnections);
     } else {
-      await _downloadSingle(client, uri, destPath, totalSize);
+      await _downloadSingleResumable(client, uri, destPath, totalSize, acceptsRanges);
     }
+  } on AsdException {
+    rethrow;
   } catch (e) {
     throw AsdException('Download failed: $e');
   } finally {
@@ -285,106 +367,143 @@ Future<void> downloadFile(String url, String destPath) async {
   }
 }
 
-Future<void> _downloadSingle(HttpClient client, Uri uri, String destPath, int? totalSize) async {
-  final request = await client.getUrl(uri);
-  final response = await request.close();
-  if (response.statusCode != 200) {
-    throw AsdException('HTTP ${response.statusCode} for $uri');
+Future<void> _downloadSingleResumable(
+    HttpClient client, Uri uri, String destPath, int? totalSize, bool acceptsRanges) async {
+  final file = File(destPath);
+  var alreadyHave = 0;
+  if (acceptsRanges && await file.exists()) {
+    alreadyHave = await file.length();
+    if (totalSize != null && alreadyHave >= totalSize) return;
+  } else if (await file.exists()) {
+    await file.delete();
   }
-  final sink = File(destPath).openWrite();
-  var received = 0;
-  try {
-    await for (final chunk in response) {
-      sink.add(chunk);
-      received += chunk.length;
-      _printProgress(received, totalSize);
+
+  final progress = _Progress(totalSize, alreadyHave);
+  var attempt = 0;
+  while (true) {
+    try {
+      final request = await client.getUrl(uri);
+      if (alreadyHave > 0) {
+        request.headers.set('range', 'bytes=$alreadyHave-');
+      }
+      final response = await request.close();
+      if (alreadyHave > 0 && response.statusCode == 200) {
+        alreadyHave = 0;
+        progress.received = 0;
+      } else if (response.statusCode != 200 && response.statusCode != 206) {
+        throw AsdException('HTTP ${response.statusCode} for $uri');
+      }
+      final sink = file.openWrite(mode: alreadyHave > 0 ? FileMode.append : FileMode.write);
+      try {
+        await for (final chunk in response) {
+          sink.add(chunk);
+          progress.add(chunk.length);
+        }
+      } finally {
+        await sink.close();
+      }
+      progress.finish();
+      return;
+    } catch (e) {
+      attempt++;
+      if (attempt > _maxChunkRetries) {
+        throw AsdException('Download failed after $_maxChunkRetries retries: $e');
+      }
+      alreadyHave = await file.exists() ? await file.length() : 0;
+      progress.received = alreadyHave;
+      stdout.write('\r\x1b[K');
+      stderr.writeln('Connection error, retrying ($attempt/$_maxChunkRetries) ...');
+      await Future.delayed(Duration(milliseconds: 500 * attempt));
     }
-  } finally {
-    await sink.close();
   }
-  stdout.writeln();
 }
 
 Future<void> _downloadRanged(HttpClient client, Uri uri, String destPath, int totalSize, int connections) async {
   final chunkSize = (totalSize / connections).ceil();
-  final received = List<int>.filled(connections, 0);
-  var lastPrint = DateTime.now();
-
-  void reportProgress() {
-    final now = DateTime.now();
-    if (now.difference(lastPrint).inMilliseconds < 200) return;
-    lastPrint = now;
-    final sum = received.fold<int>(0, (a, b) => a + b);
-    _printProgress(sum, totalSize);
-  }
-
-  final partPaths = <String>[];
-  final futures = <Future<void>>[];
+  final chunks = <_ChunkSpec>[];
   for (var i = 0; i < connections; i++) {
     final start = i * chunkSize;
     if (start >= totalSize) break;
     final rawEnd = start + chunkSize - 1;
     final end = rawEnd < totalSize - 1 ? rawEnd : totalSize - 1;
-    final partPath = '$destPath.part$i';
-    partPaths.add(partPath);
-    futures.add(_downloadChunkToFile(client, uri, partPath, start, end, i, received, reportProgress));
+    chunks.add(_ChunkSpec(i, start, end, '$destPath.part$i'));
+  }
+
+  var initialReceived = 0;
+  for (final c in chunks) {
+    final partFile = File(c.partPath);
+    if (await partFile.exists()) {
+      final size = await partFile.length();
+      final expected = c.end - c.start + 1;
+      c.done = size.clamp(0, expected);
+      initialReceived += c.done;
+    }
+  }
+
+  final progress = _Progress(totalSize, initialReceived);
+  final futures = <Future<void>>[];
+  for (final c in chunks) {
+    futures.add(_downloadChunkToFile(client, uri, c, progress));
   }
   await Future.wait(futures);
-  stdout.writeln();
+  progress.finish();
 
   final sink = File(destPath).openWrite();
   try {
-    for (final partPath in partPaths) {
-      await sink.addStream(File(partPath).openRead());
+    for (final c in chunks) {
+      await sink.addStream(File(c.partPath).openRead());
     }
   } finally {
     await sink.close();
   }
-  for (final partPath in partPaths) {
+  for (final c in chunks) {
     try {
-      await File(partPath).delete();
+      await File(c.partPath).delete();
     } catch (_) {}
   }
 }
 
-Future<void> _downloadChunkToFile(HttpClient client, Uri uri, String partPath, int start, int end, int index,
-    List<int> received, void Function() onProgress) async {
-  final request = await client.getUrl(uri);
-  request.headers.set('range', 'bytes=$start-$end');
-  final response = await request.close();
-  if (response.statusCode != 206 && response.statusCode != 200) {
-    throw AsdException('HTTP ${response.statusCode} for chunk $index of $uri');
-  }
-  final sink = File(partPath).openWrite();
-  try {
-    await for (final chunk in response) {
-      sink.add(chunk);
-      received[index] += chunk.length;
-      onProgress();
+class _ChunkSpec {
+  final int index;
+  final int start;
+  final int end;
+  final String partPath;
+  int done = 0;
+  _ChunkSpec(this.index, this.start, this.end, this.partPath);
+}
+
+Future<void> _downloadChunkToFile(HttpClient client, Uri uri, _ChunkSpec chunk, _Progress progress) async {
+  final expected = chunk.end - chunk.start + 1;
+  var attempt = 0;
+  while (chunk.done < expected) {
+    try {
+      final rangeStart = chunk.start + chunk.done;
+      final request = await client.getUrl(uri);
+      request.headers.set('range', 'bytes=$rangeStart-${chunk.end}');
+      final response = await request.close();
+      if (response.statusCode != 206 && response.statusCode != 200) {
+        throw AsdException('HTTP ${response.statusCode} for chunk ${chunk.index} of $uri');
+      }
+      final sink = File(chunk.partPath).openWrite(mode: chunk.done > 0 ? FileMode.append : FileMode.write);
+      try {
+        await for (final part in response) {
+          sink.add(part);
+          chunk.done += part.length;
+          progress.add(part.length);
+        }
+      } finally {
+        await sink.close();
+      }
+    } catch (e) {
+      attempt++;
+      if (attempt > _maxChunkRetries) {
+        throw AsdException('Chunk ${chunk.index} failed after $_maxChunkRetries retries: $e');
+      }
+      final partFile = File(chunk.partPath);
+      chunk.done = await partFile.exists() ? await partFile.length() : 0;
+      await Future.delayed(Duration(milliseconds: 500 * attempt));
     }
-  } finally {
-    await sink.close();
   }
-}
-
-void _printProgress(int received, int? total) {
-  if (total != null && total > 0) {
-    final pct = (received / total * 100).clamp(0, 100).toStringAsFixed(1);
-    stdout.write('\rDownloading... $pct% (${_humanSize(received)} / ${_humanSize(total)})');
-  } else {
-    stdout.write('\rDownloading... ${_humanSize(received)}');
-  }
-}
-
-String _humanSize(int bytes) {
-  const units = ['B', 'KB', 'MB', 'GB'];
-  double size = bytes.toDouble();
-  var unit = 0;
-  while (size >= 1024 && unit < units.length - 1) {
-    size /= 1024;
-    unit++;
-  }
-  return '${size.toStringAsFixed(1)}${units[unit]}';
 }
 
 // ===================== SHA-1 =====================
@@ -509,7 +628,19 @@ class _ZipEntry {
   final int compressedSize;
   final int uncompressedSize;
   final int localHeaderOffset;
-  _ZipEntry(this.name, this.compressionMethod, this.compressedSize, this.uncompressedSize, this.localHeaderOffset);
+  final int externalAttributes;
+  final int versionMadeBy;
+  _ZipEntry(this.name, this.compressionMethod, this.compressedSize, this.uncompressedSize, this.localHeaderOffset,
+      this.externalAttributes, this.versionMadeBy);
+
+  int? get unixMode {
+    final hostOs = (versionMadeBy >> 8) & 0xFF;
+    if (hostOs != 3) return null;
+    final mode = (externalAttributes >> 16) & 0xFFFF;
+    return mode == 0 ? null : mode;
+  }
+
+  bool get isSymlink => (unixMode ?? 0) & 0xF000 == 0xA000;
 }
 
 int _readU16(Uint8List bytes, int offset) => ByteData.sublistView(bytes, offset, offset + 2).getUint16(0, Endian.little);
@@ -558,12 +689,14 @@ Future<void> extractZip(String zipPath, String destDir) async {
     var pos = 0;
     while (pos + 46 <= cdBytes.length) {
       if (_readU32(cdBytes, pos) != _cdSig) break;
+      final versionMadeBy = _readU16(cdBytes, pos + 4);
       final compressionMethod = _readU16(cdBytes, pos + 10);
       var compressedSize = _readU32(cdBytes, pos + 20);
       var uncompressedSize = _readU32(cdBytes, pos + 24);
       final nameLen = _readU16(cdBytes, pos + 28);
       final extraLen = _readU16(cdBytes, pos + 30);
       final commentLen = _readU16(cdBytes, pos + 32);
+      final externalAttributes = _readU32(cdBytes, pos + 38);
       var localHeaderOffset = _readU32(cdBytes, pos + 42);
       final nameBytes = cdBytes.sublist(pos + 46, pos + 46 + nameLen);
       final name = utf8.decode(nameBytes, allowMalformed: true);
@@ -593,7 +726,8 @@ Future<void> extractZip(String zipPath, String destDir) async {
         }
       }
 
-      entries.add(_ZipEntry(name, compressionMethod, compressedSize, uncompressedSize, localHeaderOffset));
+      entries.add(_ZipEntry(
+          name, compressionMethod, compressedSize, uncompressedSize, localHeaderOffset, externalAttributes, versionMadeBy));
       pos += 46 + nameLen + extraLen + commentLen;
     }
 
@@ -640,7 +774,33 @@ Future<void> _extractEntry(RandomAccessFile file, _ZipEntry entry, String destDi
   }
 
   await Directory(pathDirname(outPath)).create(recursive: true);
+
+  if (entry.isSymlink && !Platform.isWindows) {
+    final target = utf8.decode(outBytes, allowMalformed: true);
+    final link = Link(outPath);
+    final isExistingLink = await FileSystemEntity.isLink(outPath);
+    if (isExistingLink) {
+      try {
+        await link.delete();
+      } catch (_) {}
+    } else if (await File(outPath).exists()) {
+      try {
+        await File(outPath).delete();
+      } catch (_) {}
+    }
+    await link.create(target, recursive: true);
+    return;
+  }
+
   await File(outPath).writeAsBytes(outBytes);
+
+  final mode = entry.unixMode;
+  if (mode != null && !Platform.isWindows) {
+    final perms = (mode & 0x1FF).toRadixString(8).padLeft(3, '0');
+    try {
+      await Process.run('chmod', [perms, outPath]);
+    } catch (_) {}
+  }
 }
 
 Future<void> flattenSingleSubdir(String destDir) async {
@@ -814,35 +974,39 @@ Future<void> doInstall(AsdConfig cfg, String name, String version) async {
   print('Downloading: ${match.name} (${match.rev})');
   print('Path: $destDir');
 
-  final tempDir = await Directory.systemTemp.createTemp('asd_');
-  final tempZip = joinPath([tempDir.path, 'package.zip']);
-  try {
-    await downloadFile(match.url, tempZip);
+  final cacheDir = joinPath([pathDirname(cfg.csvFile), 'downloads']);
+  await Directory(cacheDir).create(recursive: true);
+  final safeName = match.path.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+  final tempZip = joinPath([cacheDir, '$safeName.zip']);
 
-    final skipChecksum = Platform.environment['ASD_SKIP_CHECKSUM'] == '1';
-    if (match.checksum.isNotEmpty && !skipChecksum) {
-      print('Verifying checksum ...');
-      final actual = await sha1OfFile(tempZip);
-      if (actual.toLowerCase() != match.checksum.toLowerCase()) {
-        throw AsdException('Checksum mismatch! Expected ${match.checksum}, got $actual');
-      }
-      print('Checksum OK.');
+  await downloadFile(match.url, tempZip);
+
+  final skipChecksum = Platform.environment['ASD_SKIP_CHECKSUM'] == '1';
+  if (match.checksum.isNotEmpty && !skipChecksum) {
+    print('Verifying checksum ...');
+    final actual = await sha1OfFile(tempZip);
+    if (actual.toLowerCase() != match.checksum.toLowerCase()) {
+      try {
+        await File(tempZip).delete();
+      } catch (_) {}
+      throw AsdException('Checksum mismatch! Expected ${match.checksum}, got $actual. Partial file removed, retry the install.');
     }
-
-    print('Extracting ...');
-    await Directory(destDir).create(recursive: true);
-    await extractZip(tempZip, destDir);
-    await flattenSingleSubdir(destDir);
-
-    print('Generating package.xml ...');
-    await writePackageXml(destDir, match.path, match.name, match.rev);
-
-    print('Done! ${match.name} installed successfully.');
-  } finally {
-    try {
-      await tempDir.delete(recursive: true);
-    } catch (_) {}
+    print('Checksum OK.');
   }
+
+  print('Extracting ...');
+  await Directory(destDir).create(recursive: true);
+  await extractZip(tempZip, destDir);
+  await flattenSingleSubdir(destDir);
+
+  print('Generating package.xml ...');
+  await writePackageXml(destDir, match.path, match.name, match.rev);
+
+  try {
+    await File(tempZip).delete();
+  } catch (_) {}
+
+  print('Done! ${match.name} installed successfully.');
 }
 
 Future<void> doRemove(AsdConfig cfg, String name) async {
@@ -875,6 +1039,52 @@ Future<void> doRemove(AsdConfig cfg, String name) async {
   print("Done! '$name' removed.");
 }
 
+enum _PkgIssue { none, empty, missingXml, notInRegistry, checksumMismatch }
+
+Future<_PkgIssue> _diagnosePackage(AsdConfig cfg, Directory dir, PkgXmlInfo? info, List<List<String>> rows) async {
+  if (info == null) return _PkgIssue.missingXml;
+  final contentCount = await countNonXmlFiles(dir);
+  if (contentCount == 0) return _PkgIssue.empty;
+  final match = findMatch(rows, info.path, info.version);
+  if (match == null) return _PkgIssue.notInRegistry;
+  final skipChecksum = Platform.environment['ASD_SKIP_CHECKSUM'] == '1';
+  if (match.checksum.isNotEmpty && !skipChecksum) {
+    final safeName = match.path.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+    final cachedZip = joinPath([pathDirname(cfg.csvFile), 'downloads', '$safeName.zip']);
+    if (await File(cachedZip).exists()) {
+      final actual = await sha1OfFile(cachedZip);
+      if (actual.toLowerCase() != match.checksum.toLowerCase()) return _PkgIssue.checksumMismatch;
+    }
+  }
+  return _PkgIssue.none;
+}
+
+String _issueLabel(_PkgIssue issue) {
+  switch (issue) {
+    case _PkgIssue.empty:
+      return 'no content files';
+    case _PkgIssue.missingXml:
+      return 'unreadable package.xml';
+    case _PkgIssue.notInRegistry:
+      return 'no longer in registry, skipping';
+    case _PkgIssue.checksumMismatch:
+      return 'cached archive checksum mismatch';
+    case _PkgIssue.none:
+      return 'OK';
+  }
+}
+
+Future<bool> _repairPackage(AsdConfig cfg, Directory dir, PkgXmlInfo info) async {
+  try {
+    if (await dir.exists()) await dir.delete(recursive: true);
+    await doInstall(cfg, info.path, info.version);
+    return true;
+  } catch (e) {
+    print('Error: Failed to fix ${info.name} (${info.version}): $e');
+    return false;
+  }
+}
+
 Future<void> doFix(AsdConfig cfg, String name) async {
   await ensureCsvAvailable(cfg);
   final rootDir = Directory(cfg.sdkRoot);
@@ -882,36 +1092,41 @@ Future<void> doFix(AsdConfig cfg, String name) async {
     print('SDK root not found at ${cfg.sdkRoot}');
     return;
   }
+  final rows = await readCsvRows(cfg.csvFile);
 
   if (name.isEmpty) {
     print('Checking all installed packages for issues ...');
-    var fixed = 0, failed = 0, allOk = true;
+    var fixed = 0, failed = 0, skipped = 0, allOk = true;
     final xmlFiles = <File>[];
     await for (final entity in rootDir.list(recursive: true, followLinks: false)) {
       if (entity is File && entity.path.endsWith('package.xml')) xmlFiles.add(entity);
     }
     for (final xmlFile in xmlFiles) {
       final info = await parsePackageXml(xmlFile);
-      if (info == null) continue;
       final dir = Directory(pathDirname(xmlFile.path));
-      final contentCount = await countNonXmlFiles(dir);
-      if (contentCount == 0) {
-        allOk = false;
-        print('Fixing: ${info.name} (${info.version}) ...');
-        try {
-          await dir.delete(recursive: true);
-          await doInstall(cfg, info.path, info.version);
-          fixed++;
-        } catch (e) {
-          print('Error: Failed to fix ${info.name} (${info.version}): $e');
-          failed++;
-        }
+      final issue = await _diagnosePackage(cfg, dir, info, rows);
+      if (issue == _PkgIssue.none) continue;
+      allOk = false;
+      final label = info != null ? '${info.name} (${info.version})' : dir.path;
+      if (issue == _PkgIssue.notInRegistry || issue == _PkgIssue.missingXml) {
+        print('Skipping $label: ${_issueLabel(issue)}');
+        skipped++;
+        continue;
+      }
+      print('Fixing $label: ${_issueLabel(issue)} ...');
+      if (await _repairPackage(cfg, dir, info!)) {
+        fixed++;
+      } else {
+        failed++;
       }
     }
     if (allOk) {
       print('All packages OK.');
     } else {
-      print('Fixed $fixed package(s).${failed > 0 ? ' Failed: $failed.' : ''}');
+      final parts = <String>['Fixed $fixed package(s)'];
+      if (failed > 0) parts.add('failed: $failed');
+      if (skipped > 0) parts.add('skipped: $skipped');
+      print('${parts.join(', ')}.');
     }
   } else {
     File? found;
@@ -925,23 +1140,21 @@ Future<void> doFix(AsdConfig cfg, String name) async {
       throw AsdException("No installed package matching '$name'.");
     }
     final info = await parsePackageXml(found);
-    if (info == null) {
-      throw AsdException('Failed to parse package metadata for $name.');
-    }
     final dir = Directory(pathDirname(found.path));
-    final contentCount = await countNonXmlFiles(dir);
-    if (contentCount == 0) {
-      print('Issue: No content files found in ${dir.path}');
-      print('Reinstalling: ${info.name} (${info.version}) ...');
-      try {
-        await dir.delete(recursive: true);
-        await doInstall(cfg, info.path, info.version);
-        print('Done! ${info.name} (${info.version}) repaired.');
-      } catch (e) {
-        throw AsdException('Failed to repair ${info.name} (${info.version}): $e');
-      }
+    final issue = await _diagnosePackage(cfg, dir, info, rows);
+    if (issue == _PkgIssue.none) {
+      print('${info!.name} (${info.version}) is OK.');
+      return;
+    }
+    if (issue == _PkgIssue.notInRegistry || issue == _PkgIssue.missingXml) {
+      throw AsdException('Cannot fix ${info?.name ?? name}: ${_issueLabel(issue)}.');
+    }
+    print('Issue: ${_issueLabel(issue)} in ${dir.path}');
+    print('Reinstalling: ${info!.name} (${info.version}) ...');
+    if (await _repairPackage(cfg, dir, info)) {
+      print('Done! ${info.name} (${info.version}) repaired.');
     } else {
-      print('${info.name} (${info.version}) is OK.');
+      throw AsdException('Failed to repair ${info.name} (${info.version}).');
     }
   }
 }
@@ -962,21 +1175,20 @@ Future<void> doVerify(AsdConfig cfg, String name, String version) async {
     return;
   }
   print('Downloading archive to verify checksum ...');
-  final tempDir = await Directory.systemTemp.createTemp('asd_verify_');
-  final tempFile = joinPath([tempDir.path, 'verify.zip']);
-  try {
-    await downloadFile(match.url, tempFile);
-    final actual = await sha1OfFile(tempFile);
-    print('Registry checksum:   ${match.checksum}');
-    print('Downloaded checksum: $actual');
-    if (actual.toLowerCase() == match.checksum.toLowerCase()) {
-      print('Checksum OK. Archive is authentic.');
-    } else {
-      throw AsdException('Checksum mismatch! Archive may be corrupted or tampered with.');
-    }
-  } finally {
+  final cacheDir = joinPath([pathDirname(cfg.csvFile), 'downloads']);
+  await Directory(cacheDir).create(recursive: true);
+  final safeName = match.path.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+  final tempFile = joinPath([cacheDir, '$safeName.zip']);
+  await downloadFile(match.url, tempFile);
+  final actual = await sha1OfFile(tempFile);
+  print('Registry checksum:   ${match.checksum}');
+  print('Downloaded checksum: $actual');
+  if (actual.toLowerCase() == match.checksum.toLowerCase()) {
+    print('Checksum OK. Archive is authentic.');
+  } else {
     try {
-      await tempDir.delete(recursive: true);
+      await File(tempFile).delete();
     } catch (_) {}
+    throw AsdException('Checksum mismatch! Archive may be corrupted or tampered with.');
   }
 }
