@@ -15,11 +15,11 @@ jobs:
           - os: ubuntu-latest
             target: linux
             asd_output: asd
-            installer_output: installer
+            installer_output: asd-installer
           - os: windows-latest
             target: windows
             asd_output: asd.exe
-            installer_output: installer.exe
+            installer_output: asd-installer.exe
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
